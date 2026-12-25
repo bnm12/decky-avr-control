@@ -169,14 +169,15 @@ class TelnetTransport:
                     return key
             return None
 
+        ask_mode = "MS?" in commands
         await self.session.transact(
             [command.encode("ascii") + b"\r" for command in commands],
             classify,
             frozenset({"complete"}),
             timeout=_STATUS_TIMEOUT,
             min_interval=COMMAND_INTERVAL,
-            optional=frozenset({"mode"}),
-            optional_grace=_STATUS_MODE_GRACE,
+            optional=frozenset({"mode"}) if ask_mode else frozenset(),
+            optional_grace=_STATUS_MODE_GRACE if ask_mode else 0,
         )
         return lines
 
