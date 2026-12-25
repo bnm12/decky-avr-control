@@ -4,14 +4,20 @@ import asyncio
 import json
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs
 
 from tests import PY_MODULES  # noqa: F401
-from tests.fakes import FakeSsdpResponder
+from tests.fakes import (
+    FakeSsdpResponder,
+    FastThreadingHTTPServer,
+    ManualAsyncClock,
+    wait_for_ssdp_datagrams,
+)
 from avr_control import ssdp
 from avr_control.drivers.base import MUTE, VOLUME, DriverError, ModeState, Status
 from avr_control.drivers.heos import HEOS_SSDP_ST, HeosDriver
+from avr_control.drivers.receiver_session import session_timing
 
 
 class FakeHeos:
@@ -37,9 +43,21 @@ class FakeHeos:
             },
         ]
         self.commands: list[str] = []
+        self._command_event = asyncio.Event()
         self.stale_volume_before_readback: int | None = None
         self.report_mute = True
         self.server = None
+
+    async def wait_for_command(self, expected: str, timeout: float = 5.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while expected not in self.commands:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError(f"Command {expected!r} not received")
+            self._command_event.clear()
+            if expected in self.commands:
+                return
+            await asyncio.wait_for(self._command_event.wait(), remaining)
 
     async def start(self):
         self.server = await asyncio.start_server(self.handle, "127.0.0.1", 0)
@@ -66,6 +84,7 @@ class FakeHeos:
                 path, _, query = request[len("heos://") :].partition("?")
                 args = parse_qs(query)
                 self.commands.append(path)
+                self._command_event.set()
                 await self.send(
                     writer,
                     path,
@@ -196,8 +215,16 @@ class HeosDriverTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_keeps_volume_when_mute_is_not_reported(self):
         self.fake.report_mute = False
-
-        self.assertEqual(await self.driver.status(), Status(volume=34, muted=None))
+        clock = ManualAsyncClock()
+        with session_timing(
+            clock=clock, sleep=clock.sleep, wait_for=clock.wait_for
+        ):
+            driver = HeosDriver({"host": "127.0.0.1", "port": self.port})
+            task = asyncio.create_task(driver.status())
+            await self.fake.wait_for_command("player/get_mute")
+            await clock.wait_until_waiting()
+            await clock.advance(2.0)
+            self.assertEqual(await task, Status(volume=34, muted=None))
 
     async def test_mode_state_has_no_io_for_driver_without_mode_support(self):
         driver = HeosDriver({})
@@ -320,7 +347,7 @@ class HeosDriverTests(unittest.IsolatedAsyncioTestCase):
         handler = type(
             "Handler", (HeosDescriptionHandler,), {"friendly_name": friendly_name}
         )
-        http_server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        http_server = FastThreadingHTTPServer(("127.0.0.1", 0), handler)
         thread = threading.Thread(target=http_server.serve_forever, daemon=True)
         thread.start()
         location = f"http://127.0.0.1:{http_server.server_port}/device.xml"
@@ -329,11 +356,14 @@ class HeosDriverTests(unittest.IsolatedAsyncioTestCase):
             lambda: FakeSsdpResponder(location), local_addr=("127.0.0.1", 0)
         )
         old_address = ssdp.SSDP_ADDRESS
+        old_wait = ssdp.WAIT_SEARCH
         try:
             ssdp.SSDP_ADDRESS = transport.get_extra_info("sockname")
+            ssdp.WAIT_SEARCH = wait_for_ssdp_datagrams(2)
             found = await HeosDriver.discover(0.1)
         finally:
             ssdp.SSDP_ADDRESS = old_address
+            ssdp.WAIT_SEARCH = old_wait
             transport.close()
             http_server.shutdown()
             http_server.server_close()

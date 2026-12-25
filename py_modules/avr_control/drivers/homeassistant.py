@@ -8,7 +8,7 @@ import math
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import ClassVar
+from typing import Awaitable, Callable, ClassVar
 
 from .base import (
     MODE,
@@ -99,8 +99,16 @@ class HomeAssistantDriver(Driver):
     )
     scale = VolumeScale(min=0, max=100, unit="%", zero=0, steps_per_unit=1, default_cap=60)
 
-    def __init__(self, config: dict):
+    def __init__(
+        self,
+        config: dict,
+        *,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+    ):
         super().__init__(config)
+        self._clock = clock
+        self._sleep = sleep or asyncio.sleep
         self._supported_features: int | None = None
         self._sound_mode_list: list[str] | None = None
         self._sound_mode_list_complete = False
@@ -275,11 +283,16 @@ class HomeAssistantDriver(Driver):
         if not self._supported_features & feature:
             raise Unsupported(message)
 
+    def _now(self) -> float:
+        if self._clock is not None:
+            return self._clock()
+        return asyncio.get_running_loop().time()
+
     async def _confirm(self, field: str, requested):
-        deadline = asyncio.get_running_loop().time() + CONFIRM_TIMEOUT
+        deadline = self._now() + CONFIRM_TIMEOUT
         last_observed = None
         while True:
-            remaining = deadline - asyncio.get_running_loop().time()
+            remaining = deadline - self._now()
             if remaining <= 0:
                 return last_observed
             try:
@@ -290,10 +303,10 @@ class HomeAssistantDriver(Driver):
             last_observed = confirmed
             if confirmed == requested:
                 return confirmed
-            remaining = deadline - asyncio.get_running_loop().time()
+            remaining = deadline - self._now()
             if remaining <= 0:
                 return last_observed
-            await asyncio.sleep(min(CONFIRM_INTERVAL, remaining))
+            await self._sleep(min(CONFIRM_INTERVAL, remaining))
 
     async def set_volume(self, raw: int) -> int:
         await self._require_feature(

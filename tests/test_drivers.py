@@ -4,7 +4,12 @@ import asyncio
 import unittest
 
 from tests import PY_MODULES  # noqa: F401
-from tests.fakes import FakeEiscp, FakeEiscpDiscovery, FakePioneerTelnet
+from tests.fakes import (
+    FakeEiscp,
+    FakeEiscpDiscovery,
+    FakePioneerTelnet,
+    ManualAsyncClock,
+)
 from avr_control.drivers.base import (
     MODE,
     MUTE,
@@ -19,6 +24,7 @@ from avr_control.drivers.base import (
 from avr_control.drivers.eiscp import EiscpDriver
 from avr_control.drivers import eiscp as eiscp_module
 from avr_control.drivers.pioneer_telnet import PioneerTelnetDriver
+from avr_control.drivers.receiver_session import session_timing
 
 
 class EiscpDriverTests(unittest.IsolatedAsyncioTestCase):
@@ -62,10 +68,25 @@ class EiscpDriverTests(unittest.IsolatedAsyncioTestCase):
     async def test_set_volume_returns_last_state_when_confirmation_deadline_expires(self):
         self.fake.stale_volume_before_ack = 0x20
         self.fake.suppress_volume_ack = True
+        clock = ManualAsyncClock()
+        events = asyncio.Queue()
 
-        started = asyncio.get_running_loop().time()
-        self.assertEqual(await self.driver.set_volume(0x30), 0x20)
-        self.assertGreaterEqual(asyncio.get_running_loop().time() - started, 1.5)
+        with session_timing(
+            clock=clock, sleep=clock.sleep, wait_for=clock.wait_for
+        ):
+            unsubscribe = await self.driver.watch(events.put_nowait)
+            try:
+                started = clock()
+                task = asyncio.create_task(self.driver.set_volume(0x30))
+                self.assertEqual(
+                    await asyncio.wait_for(events.get(), 5.0), Status(volume=0x20)
+                )
+                await clock.wait_until_waiting()
+                await clock.advance(2.0)
+                self.assertEqual(await task, 0x20)
+                self.assertGreaterEqual(clock() - started, 1.5)
+            finally:
+                await unsubscribe()
 
     async def test_mode_state_uses_measured_modes_without_offering_unknown_current(self):
         status = await self.driver.status()
@@ -191,31 +212,70 @@ class EiscpDriverTests(unittest.IsolatedAsyncioTestCase):
     async def test_standby_reports_power_without_optional_fields(self):
         self.fake.standby = True
         self.fake.power = False
-        status = await self.driver.status()
+        clock = ManualAsyncClock()
+        with session_timing(
+            clock=clock, sleep=clock.sleep, wait_for=clock.wait_for
+        ):
+            task = asyncio.create_task(self.driver.status())
+            await clock.wait_until_waiting(max_delay=0.6)
+            await clock.advance(0.6)
+            status = await task
         self.assertEqual(status.power, False)
         self.assertIsNone(status.volume)
         self.assertIsNone(status.muted)
         self.assertIsNone(status.mode)
 
     async def test_powered_receiver_waits_for_delayed_volume_and_mute(self):
+        clock = ManualAsyncClock()
+        self.fake.sleep = clock.sleep
         self.fake.status_delay = 0.8
 
-        status = await self.driver.status()
+        with session_timing(
+            clock=clock, sleep=clock.sleep, wait_for=clock.wait_for
+        ):
+            task = asyncio.create_task(self.driver.status())
+            await self.fake.wait_for_command("MVLQSTN")
+            await self.fake.wait_for_command("AMTQSTN")
+            await clock.wait_until_waiting(count=3)
+            await clock.advance(0.7)
+            self.assertFalse(task.done())
+            await clock.advance(0.1)
+            status = await task
 
         self.assertEqual((status.volume, status.muted, status.power), (48, False, True))
 
     async def test_status_accepts_volume_and_mute_when_power_is_unknown(self):
+        clock = ManualAsyncClock()
+        self.fake.sleep = clock.sleep
         self.fake.report_power = False
         self.fake.status_delay = 0.1
 
-        status = await self.driver.status()
+        with session_timing(
+            clock=clock, sleep=clock.sleep, wait_for=clock.wait_for
+        ):
+            task = asyncio.create_task(self.driver.status())
+            await self.fake.wait_for_command("MVLQSTN")
+            await self.fake.wait_for_command("AMTQSTN")
+            await clock.wait_until_waiting(count=2, max_delay=0.1)
+            await clock.advance(0.1)
+            await clock.wait_until_waiting(max_delay=0.6)
+            await clock.advance(0.6)
+            status = await task
 
         self.assertEqual((status.volume, status.muted, status.power), (48, False, None))
 
     async def test_refused_mode_and_probe_yes_no(self):
         self.fake.refused_mode = "80"
-        with self.assertRaisesRegex(Refused, "didn't accept that mode"):
-            await self.driver.set_mode("80")
+        clock = ManualAsyncClock()
+        with session_timing(
+            clock=clock, sleep=clock.sleep, wait_for=clock.wait_for
+        ):
+            task = asyncio.create_task(self.driver.set_mode("80"))
+            await self.fake.wait_for_command("LMD80")
+            await clock.wait_until_waiting()
+            await clock.advance(2.0)
+            with self.assertRaisesRegex(Refused, "didn't accept that mode"):
+                await task
         self.assertEqual(self.fake.mode, "00")
         found = await EiscpDriver.probe({"host": "127.0.0.1", "port": self.port})
         self.assertIsNotNone(found)
@@ -249,17 +309,20 @@ class EiscpDriverTests(unittest.IsolatedAsyncioTestCase):
         old_targets = eiscp_module.DISCOVERY_TARGETS
         old_bind = eiscp_module.DISCOVERY_BIND_PORT
         old_port = eiscp_module.DISCOVERY_PORT
+        old_stop = eiscp_module.DISCOVERY_STOP
         try:
             eiscp_module.DISCOVERY_TARGETS = [
                 ("127.0.0.1", transport.get_extra_info("sockname")[1])
             ]
             eiscp_module.DISCOVERY_BIND_PORT = 0
             eiscp_module.DISCOVERY_PORT = transport.get_extra_info("sockname")[1]
+            eiscp_module.DISCOVERY_STOP = lambda count: count >= 4
             found = await EiscpDriver.discover(0.35)
         finally:
             eiscp_module.DISCOVERY_TARGETS = old_targets
             eiscp_module.DISCOVERY_BIND_PORT = old_bind
             eiscp_module.DISCOVERY_PORT = old_port
+            eiscp_module.DISCOVERY_STOP = old_stop
             transport.close()
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0].model, "VSX-935")

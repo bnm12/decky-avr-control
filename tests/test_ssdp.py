@@ -3,10 +3,14 @@ from __future__ import annotations
 import asyncio
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 from tests import PY_MODULES  # noqa: F401
-from tests.fakes import FakeSsdpResponder
+from tests.fakes import (
+    FakeSsdpResponder,
+    FastThreadingHTTPServer,
+    wait_for_ssdp_datagrams,
+)
 from avr_control import ssdp
 
 
@@ -30,7 +34,7 @@ class DescriptionHandler(BaseHTTPRequestHandler):
 
 class SsdpTests(unittest.IsolatedAsyncioTestCase):
     async def test_search_deduplicates_and_fetches_upnp_description(self):
-        http_server = ThreadingHTTPServer(("127.0.0.1", 0), DescriptionHandler)
+        http_server = FastThreadingHTTPServer(("127.0.0.1", 0), DescriptionHandler)
         thread = threading.Thread(target=http_server.serve_forever, daemon=True)
         thread.start()
         location = f"http://127.0.0.1:{http_server.server_port}/device.xml"
@@ -39,8 +43,10 @@ class SsdpTests(unittest.IsolatedAsyncioTestCase):
             lambda: FakeSsdpResponder(location), local_addr=("127.0.0.1", 0)
         )
         old_address = ssdp.SSDP_ADDRESS
+        old_wait = ssdp.WAIT_SEARCH
         try:
             ssdp.SSDP_ADDRESS = transport.get_extra_info("sockname")
+            ssdp.WAIT_SEARCH = wait_for_ssdp_datagrams(2)
             results = await ssdp.search("upnp:rootdevice", 0.1)
             self.assertEqual(len(results), 1)
             self.assertEqual(results[0]["location"], location)
@@ -55,6 +61,7 @@ class SsdpTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("<friendlyName>", description["raw_xml"])
         finally:
             ssdp.SSDP_ADDRESS = old_address
+            ssdp.WAIT_SEARCH = old_wait
             transport.close()
             http_server.shutdown()
             http_server.server_close()

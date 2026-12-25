@@ -4,10 +4,13 @@ import asyncio
 import json
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.error
+from http.server import BaseHTTPRequestHandler
+from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
 from tests import PY_MODULES  # noqa: F401
+from tests.fakes import FastSleepClock, FastThreadingHTTPServer
 from avr_control.drivers.base import (
     MODE,
     MUTE,
@@ -137,7 +140,7 @@ class FakeHomeAssistant:
                     return
                 self._respond(200, [])
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = FastThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         return self.httpd.server_address[1]
@@ -281,8 +284,13 @@ class HomeAssistantDriverTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_volume_set_returns_stale_observed_value(self):
         self.fake.confirm_volume = False
+        clock = FastSleepClock()
+        driver = HomeAssistantDriver(
+            self.config, clock=clock, sleep=clock.sleep
+        )
 
-        self.assertEqual(await self.driver.set_volume(20), 42)
+        self.assertEqual(await driver.set_volume(20), 42)
+        self.assertGreaterEqual(clock(), 1.5)
 
     async def test_modes_and_unknown_mode_refusal(self):
         modes = await self.driver.list_modes()
@@ -375,8 +383,12 @@ class HomeAssistantDriverTests(unittest.IsolatedAsyncioTestCase):
         driver = HomeAssistantDriver(
             {"url": url_with_token, "token": TOKEN, "entity_id": ENTITY_ID}
         )
-        with self.assertRaises(DriverError) as error:
-            await driver.status()
+        with patch(
+            "avr_control.drivers.homeassistant._read_response",
+            side_effect=urllib.error.URLError("unreachable"),
+        ):
+            with self.assertRaises(DriverError) as error:
+                await driver.status()
         self.assertNotIn(TOKEN, str(error.exception))
 
         self.fake.attributes["friendly_name"] = f"Receiver {TOKEN}"
@@ -408,7 +420,7 @@ class HomeAssistantDriverTests(unittest.IsolatedAsyncioTestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
-        capture_server = ThreadingHTTPServer(("127.0.0.1", 0), CaptureHandler)
+        capture_server = FastThreadingHTTPServer(("127.0.0.1", 0), CaptureHandler)
         capture_thread = threading.Thread(
             target=capture_server.serve_forever, daemon=True
         )
@@ -425,7 +437,7 @@ class HomeAssistantDriverTests(unittest.IsolatedAsyncioTestCase):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
-        redirect_server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redirect_server = FastThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
         redirect_thread = threading.Thread(
             target=redirect_server.serve_forever, daemon=True
         )

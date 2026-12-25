@@ -4,11 +4,15 @@ import asyncio
 import socket
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from xml.etree import ElementTree as ET
 
 from tests import PY_MODULES  # noqa: F401
-from tests.fakes import FakeSsdpResponder
+from tests.fakes import (
+    FakeSsdpResponder,
+    FastThreadingHTTPServer,
+    wait_for_ssdp_datagrams,
+)
 from avr_control import ssdp
 from avr_control.drivers.base import MUTE, ModeState, Refused, VOLUME
 from avr_control.drivers.upnp import UpnpDriver
@@ -198,9 +202,9 @@ class FakeUpnpRenderer:
             def log_message(self, _format, *args):
                 pass
 
-        server_class = ThreadingHTTPServer
+        server_class = FastThreadingHTTPServer
         if ":" in self.host:
-            class IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+            class IPv6ThreadingHTTPServer(FastThreadingHTTPServer):
                 address_family = socket.AF_INET6
 
             server_class = IPv6ThreadingHTTPServer
@@ -314,7 +318,9 @@ class UpnpDriverTests(unittest.IsolatedAsyncioTestCase):
             lambda: FakeSsdpResponder(self.location),
             local_addr=("127.0.0.1", 0),
         )
+        old_wait = ssdp.WAIT_SEARCH
         try:
+            ssdp.WAIT_SEARCH = wait_for_ssdp_datagrams(2)
             ssdp_port = transport.get_extra_info("sockname")[1]
             found = await UpnpDriver.probe(
                 {
@@ -330,6 +336,7 @@ class UpnpDriverTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("M-SEARCH * HTTP/1.1", request)
             self.assertIn(f"ST: {SERVICE_TYPE}", request)
         finally:
+            ssdp.WAIT_SEARCH = old_wait
             transport.close()
 
     async def test_discovery_uses_the_nested_renderer_identity(self):
@@ -343,8 +350,10 @@ class UpnpDriverTests(unittest.IsolatedAsyncioTestCase):
             local_addr=("127.0.0.1", 0),
         )
         old_address = ssdp.SSDP_ADDRESS
+        old_wait = ssdp.WAIT_SEARCH
         try:
             ssdp.SSDP_ADDRESS = transport.get_extra_info("sockname")
+            ssdp.WAIT_SEARCH = wait_for_ssdp_datagrams(2)
             found = await UpnpDriver.discover(0.1)
             self.assertEqual(
                 {item.id: item.model for item in found},
@@ -368,6 +377,7 @@ class UpnpDriverTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.fake.nested_volumes, {"living": 35, "kitchen": 68})
         finally:
             ssdp.SSDP_ADDRESS = old_address
+            ssdp.WAIT_SEARCH = old_wait
             transport.close()
 
     async def test_saved_location_on_previous_host_is_discarded(self):
@@ -404,8 +414,10 @@ class UpnpDriverTests(unittest.IsolatedAsyncioTestCase):
             local_addr=("127.0.0.1", 0),
         )
         old_address = ssdp.SSDP_ADDRESS
+        old_wait = ssdp.WAIT_SEARCH
         try:
             ssdp.SSDP_ADDRESS = transport.get_extra_info("sockname")
+            ssdp.WAIT_SEARCH = wait_for_ssdp_datagrams(2)
             found = await UpnpDriver.discover(0.1)
             self.assertEqual(
                 [(item.id, item.host) for item in found],
@@ -413,6 +425,7 @@ class UpnpDriverTests(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             ssdp.SSDP_ADDRESS = old_address
+            ssdp.WAIT_SEARCH = old_wait
             transport.close()
 
     async def test_probe_accepts_equivalent_expanded_ipv6_location(self):
@@ -444,11 +457,14 @@ class UpnpDriverTests(unittest.IsolatedAsyncioTestCase):
             local_addr=("127.0.0.1", 0),
         )
         old_address = ssdp.SSDP_ADDRESS
+        old_wait = ssdp.WAIT_SEARCH
         try:
             ssdp.SSDP_ADDRESS = transport.get_extra_info("sockname")
+            ssdp.WAIT_SEARCH = wait_for_ssdp_datagrams(2)
             self.assertEqual(await UpnpDriver.discover(0.1), [])
         finally:
             ssdp.SSDP_ADDRESS = old_address
+            ssdp.WAIT_SEARCH = old_wait
             transport.close()
 
     async def test_soap_fault_is_reported_as_refused(self):

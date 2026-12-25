@@ -5,10 +5,14 @@ import json
 import threading
 import unittest
 import xml.etree.ElementTree as ET
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 from tests import PY_MODULES  # noqa: F401
-from tests.fakes import FakeSsdpResponder
+from tests.fakes import (
+    FakeSsdpResponder,
+    FastThreadingHTTPServer,
+    wait_for_ssdp_datagrams,
+)
 from avr_control import ssdp
 from avr_control.drivers.base import (
     DriverError,
@@ -154,7 +158,7 @@ class FakeYamahaYNC:
             def log_message(self, _format, *args):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = FastThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -363,7 +367,7 @@ class YamahaYNCDriverTests(unittest.IsolatedAsyncioTestCase):
         return 404, b"not found"
 
     async def test_discovery_only_claims_legacy_yamaha_xml_devices(self):
-        http_server = ThreadingHTTPServer(
+        http_server = FastThreadingHTTPServer(
             ("127.0.0.1", 0), YamahaYNCDescriptionHandler
         )
         thread = threading.Thread(target=http_server.serve_forever, daemon=True)
@@ -374,9 +378,11 @@ class YamahaYNCDriverTests(unittest.IsolatedAsyncioTestCase):
             lambda: FakeSsdpResponder(location), local_addr=("127.0.0.1", 0)
         )
         old_address = ssdp.SSDP_ADDRESS
+        old_wait = ssdp.WAIT_SEARCH
         old_yxc = YamahaYNCDescriptionHandler.include_yxc
         try:
             ssdp.SSDP_ADDRESS = transport.get_extra_info("sockname")
+            ssdp.WAIT_SEARCH = wait_for_ssdp_datagrams(2)
             YamahaYNCDescriptionHandler.include_yxc = False
             found = await YamahaYNCDriver.discover(0.1)
             self.assertEqual(len(found), 1)
@@ -393,6 +399,7 @@ class YamahaYNCDriverTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(responder.requests), 8)
         finally:
             ssdp.SSDP_ADDRESS = old_address
+            ssdp.WAIT_SEARCH = old_wait
             YamahaYNCDescriptionHandler.include_yxc = old_yxc
             transport.close()
             http_server.shutdown()
