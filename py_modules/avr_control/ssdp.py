@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import urllib.request
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from . import xmltree as ET
 
@@ -15,8 +15,11 @@ class _SearchProtocol(asyncio.DatagramProtocol):
     def __init__(self):
         self.responses: list[dict[str, str]] = []
         self.seen: set[tuple[str, str, str, str, str]] = set()
+        self.received_count = 0
+        self.received = asyncio.Event()
 
     def datagram_received(self, data: bytes, addr) -> None:
+        self.received_count += 1
         text = data.decode("iso-8859-1", errors="ignore")
         headers: dict[str, str] = {}
         for line in text.splitlines()[1:]:
@@ -41,6 +44,14 @@ class _SearchProtocol(asyncio.DatagramProtocol):
         if any(signature) and signature not in self.seen:
             self.seen.add(signature)
             self.responses.append(item)
+        self.received.set()
+
+
+async def _default_wait_search(timeout: float, _protocol: _SearchProtocol) -> None:
+    await asyncio.sleep(max(0.0, timeout))
+
+
+WAIT_SEARCH: Callable[[float, _SearchProtocol], Awaitable[None]] = _default_wait_search
 
 
 async def search(st: str, timeout: float) -> list[dict]:
@@ -59,7 +70,7 @@ async def search(st: str, timeout: float) -> list[dict]:
     ).encode("ascii")
     try:
         transport.sendto(request, SSDP_ADDRESS)
-        await asyncio.sleep(max(0.0, timeout))
+        await WAIT_SEARCH(timeout, protocol)
         return list(protocol.responses)
     finally:
         transport.close()
@@ -83,7 +94,7 @@ async def search_host(
     ).encode("ascii")
     try:
         transport.sendto(request, (host, port))
-        await asyncio.sleep(max(0.0, timeout))
+        await WAIT_SEARCH(timeout, protocol)
         return list(protocol.responses)
     finally:
         transport.close()

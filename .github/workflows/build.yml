@@ -21,6 +21,7 @@ jobs:
           python-version: "3.10"
 
       - name: Test Python backend
+        timeout-minutes: 3
         run: python -m unittest discover -s tests -t . -v
 
       - uses: pnpm/action-setup@v4

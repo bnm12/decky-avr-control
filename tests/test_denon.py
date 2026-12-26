@@ -3,11 +3,17 @@ from __future__ import annotations
 import asyncio
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
 from tests import PY_MODULES  # noqa: F401
+from tests.fakes import (
+    FastSleepClock,
+    FastThreadingHTTPServer,
+    ManualAsyncClock,
+    wait_for_ssdp_datagrams,
+)
 from avr_control import ssdp
 from avr_control.drivers.base import (
     MODE,
@@ -19,7 +25,8 @@ from avr_control.drivers.base import (
     Refused,
     Status,
 )
-from avr_control.drivers.denon import DenonDriver, TelnetTransport
+from avr_control.drivers.denon import DenonDriver, TelnetTransport, _read_telnet_line
+from avr_control.drivers.receiver_session import session_timing, shared_session
 
 
 def encode_volume(raw: int) -> str:
@@ -295,7 +302,7 @@ class FakeHttpDenon:
             def log_message(self, _format, *args):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = FastThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.port = self.server.server_port
@@ -340,7 +347,7 @@ class RecordedHttpDenon:
             def log_message(self, _format, *args):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = FastThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.port = self.server.server_port
@@ -353,6 +360,13 @@ class RecordedHttpDenon:
 
 class DenonDriverTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.fast_clock = FastSleepClock()
+        self._timing_cm = session_timing(
+            clock=self.fast_clock,
+            sleep=self.fast_clock.sleep,
+            wait_for=self.fast_clock.wait_for,
+        )
+        self._timing_cm.__enter__()
         self.fake = FakeDenon()
         self.port = await self.fake.start()
         self.config = {"host": "127.0.0.1", "port": self.port}
@@ -360,6 +374,7 @@ class DenonDriverTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.fake.close()
+        self._timing_cm.__exit__(None, None, None)
 
     async def test_capabilities_status_and_setters(self):
         self.assertEqual(self.driver.capabilities, {VOLUME, MUTE, POWER, MODE})
@@ -530,7 +545,15 @@ class DenonDriverTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_standby_reports_only_power(self):
         self.fake.power = False
-        status = await self.driver.status()
+        clock = ManualAsyncClock()
+        with session_timing(
+            clock=clock, sleep=clock.fast_sleep, wait_for=clock.wait_for
+        ):
+            driver = DenonDriver(dict(self.config))
+            task = asyncio.create_task(driver.status())
+            await clock.wait_until_waiting(max_delay=0.12)
+            await clock.advance(0.12)
+            status = await task
         self.assertEqual(status.power, False)
         self.assertIsNone(status.volume)
         self.assertIsNone(status.muted)
@@ -538,8 +561,15 @@ class DenonDriverTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_does_not_require_a_listening_mode_reply(self):
         self.fake.report_mode = False
-
-        status = await self.driver.status()
+        clock = ManualAsyncClock()
+        with session_timing(
+            clock=clock, sleep=clock.fast_sleep, wait_for=clock.wait_for
+        ):
+            driver = DenonDriver(dict(self.config))
+            task = asyncio.create_task(driver.status())
+            await clock.wait_until_waiting(max_delay=0.12)
+            await clock.advance(0.12)
+            status = await task
 
         self.assertEqual((status.volume, status.muted, status.power), (91, False, True))
         self.assertIsNone(status.mode)
@@ -563,8 +593,29 @@ class DenonDriverTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mode_refusal_and_names(self):
         self.fake.refused_mode = True
-        with self.assertRaisesRegex(Refused, "didn't accept"):
-            await self.driver.set_mode("DIRECT")
+        clock = ManualAsyncClock()
+        with session_timing(
+            clock=clock, sleep=clock.fast_sleep, wait_for=clock.wait_for
+        ):
+            driver = DenonDriver(dict(self.config))
+            session = shared_session("127.0.0.1", self.port, _read_telnet_line)
+            driver._transport_adapter = TelnetTransport("127.0.0.1", self.port)
+            seen_error = asyncio.Event()
+
+            def on_frame(line: str) -> None:
+                if line == "MSERROR":
+                    seen_error.set()
+
+            session.subscribe(on_frame)
+            try:
+                task = asyncio.create_task(driver.set_mode("DIRECT"))
+                await asyncio.wait_for(seen_error.wait(), 5.0)
+                await clock.wait_until_waiting()
+                await clock.advance(1.2)
+                with self.assertRaisesRegex(Refused, "didn't accept"):
+                    await task
+            finally:
+                await session.unsubscribe(on_frame)
         self.assertEqual(self.fake.mode, "STEREO")
         self.assertEqual(
             DenonDriver.mode_label("DOLBY D+ +DSUR"), "Dolby D+ +Dsur"
@@ -582,7 +633,16 @@ class DenonDriverTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(state.complete)
 
         self.fake.power = False
-        state = await self.driver.mode_state(await self.driver.status())
+        clock = ManualAsyncClock()
+        with session_timing(
+            clock=clock, sleep=clock.fast_sleep, wait_for=clock.wait_for
+        ):
+            standby_driver = DenonDriver(dict(self.config))
+            task = asyncio.create_task(standby_driver.status())
+            await clock.wait_until_waiting(max_delay=0.12)
+            await clock.advance(0.12)
+            standby_status = await task
+        state = await self.driver.mode_state(standby_status)
         self.assertEqual(state, ModeState(None, (), complete=False))
 
         async def unexpected_status():
@@ -622,7 +682,7 @@ class DenonDriverTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_discovery_uses_ssdp_description_and_deduplicates(self):
-        http_server = ThreadingHTTPServer(("127.0.0.1", 0), DenonDescriptionHandler)
+        http_server = FastThreadingHTTPServer(("127.0.0.1", 0), DenonDescriptionHandler)
         thread = threading.Thread(target=http_server.serve_forever, daemon=True)
         thread.start()
         location = f"http://127.0.0.1:{http_server.server_port}/device.xml"
@@ -631,11 +691,14 @@ class DenonDriverTests(unittest.IsolatedAsyncioTestCase):
             lambda: FakeDenonSsdpResponder(location), local_addr=("127.0.0.1", 0)
         )
         old_address = ssdp.SSDP_ADDRESS
+        old_wait = ssdp.WAIT_SEARCH
         try:
             ssdp.SSDP_ADDRESS = transport.get_extra_info("sockname")
+            ssdp.WAIT_SEARCH = wait_for_ssdp_datagrams(2)
             found = await DenonDriver.discover(0.1)
         finally:
             ssdp.SSDP_ADDRESS = old_address
+            ssdp.WAIT_SEARCH = old_wait
             transport.close()
             http_server.shutdown()
             http_server.server_close()
@@ -702,8 +765,29 @@ class DenonDriverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("MSCUSTOM MODE", self.fake.commands)
 
         self.fake.refused_mode = True
-        with self.assertRaisesRegex(Refused, "didn't accept"):
-            await self.driver.set_mode("CUSTOM MODE")
+        clock = ManualAsyncClock()
+        with session_timing(
+            clock=clock, sleep=clock.fast_sleep, wait_for=clock.wait_for
+        ):
+            driver = DenonDriver(dict(self.config))
+            session = shared_session("127.0.0.1", self.port, _read_telnet_line)
+            driver._transport_adapter = TelnetTransport("127.0.0.1", self.port)
+            seen_error = asyncio.Event()
+
+            def on_frame(line: str) -> None:
+                if line == "MSERROR":
+                    seen_error.set()
+
+            session.subscribe(on_frame)
+            try:
+                task = asyncio.create_task(driver.set_mode("CUSTOM MODE"))
+                await asyncio.wait_for(seen_error.wait(), 5.0)
+                await clock.wait_until_waiting()
+                await clock.advance(1.2)
+                with self.assertRaisesRegex(Refused, "didn't accept"):
+                    await task
+            finally:
+                await session.unsubscribe(on_frame)
         self.assertEqual(self.fake.commands.count("MSCUSTOM MODE"), 2)
 
 

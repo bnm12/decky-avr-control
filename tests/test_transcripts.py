@@ -12,7 +12,8 @@ from pathlib import Path
 from tests import PY_MODULES  # noqa: F401
 from avr_control.drivers import get_driver_class
 from avr_control.drivers.base import Found
-from tests.fakes import FakeEiscp
+from avr_control.drivers.receiver_session import session_timing
+from tests.fakes import FakeEiscp, FastSleepClock
 from tests.replay import HttpHostMatcher, ReplayServer
 from tests.test_denon import FakeDenon, FakeHttpDenon
 from tests.test_heos import FakeHeos
@@ -191,8 +192,14 @@ class TranscriptReplayTests(unittest.IsolatedAsyncioTestCase):
             config.update({"transport": "http", "http_port": port})
         driver = driver_class(config)
         driver_error = None
+        fast_clock = FastSleepClock()
         try:
-            actual = await asyncio.wait_for(read_snapshot(driver), timeout=15)
+            with session_timing(
+                clock=fast_clock,
+                sleep=fast_clock.sleep,
+                wait_for=fast_clock.wait_for,
+            ):
+                actual = await asyncio.wait_for(read_snapshot(driver), timeout=15)
         except Exception as exc:
             driver_error = exc
             actual = None
@@ -290,8 +297,14 @@ class TranscriptReplayTests(unittest.IsolatedAsyncioTestCase):
             host="127.0.0.1",
             config={"host": "127.0.0.1", "port": port},
         )
+        fast_clock = FastSleepClock()
         try:
-            transcript = await capture_found(found)
+            with session_timing(
+                clock=fast_clock,
+                sleep=fast_clock.sleep,
+                wait_for=fast_clock.wait_for,
+            ):
+                transcript = await capture_found(found)
         finally:
             await receiver.close()
 

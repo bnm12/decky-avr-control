@@ -3151,7 +3151,11 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
             YamahaDriver,
             PioneerTelnetDriver,
         ):
-            with self.subTest(driver=driver_class.key):
+            with self.subTest(driver=driver_class.key), patch.object(
+                driver_class,
+                "status",
+                new=AsyncMock(side_effect=DriverError("offline")),
+            ):
                 self.client.registry = [driver_class]
                 self.save_settings(
                     {
@@ -3565,11 +3569,13 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         result = await self.client.game_started(92, "Mode profile")
         self.assertTrue(result["applied"])
         await delay_started.wait()
+        reapply_task = self.application._reapply_task
         await self.client.configure(
             "denon_fake", {"host": "receiver-b"}
         )
         release_delay.set()
-        await asyncio.sleep(0.02)
+        if reapply_task is not None:
+            await asyncio.gather(reapply_task, return_exceptions=True)
 
         self.assertFalse(new_receiver_mode.is_set())
 
@@ -3625,7 +3631,12 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-        connection = await client.get_connection()
+        with patch.object(
+            HomeAssistantDriver,
+            "status",
+            new=AsyncMock(side_effect=DriverError("offline")),
+        ):
+            connection = await client.get_connection()
 
         self.assertEqual(
             connection,

@@ -1,15 +1,239 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import heapq
 import re
+import selectors
+import socket
+import socketserver
 import struct
+import threading
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable
+from http.server import ThreadingHTTPServer
 
 from avr_control.drivers.eiscp import packet
+from avr_control.drivers.receiver_session import _await_with_timeout
+
+
+class FastSleepClock:
+    """Virtual clock whose sleep() advances time immediately."""
+
+    def __init__(self, start: float = 0.0):
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, delay: float) -> None:
+        if delay > 0:
+            self.sleeps.append(delay)
+            self.now += delay
+        await asyncio.sleep(0)
+
+    async def wait_for(self, awaitable, timeout: float | None):
+        if timeout is None:
+            return await awaitable
+        try:
+            return await _await_with_timeout(awaitable, timeout)
+        except asyncio.TimeoutError:
+            self.now += max(0.0, timeout)
+            raise
+
+
+class ManualAsyncClock:
+    """Deterministic virtual clock for asyncio sleep and wait_for in tests."""
+
+    def __init__(self, start: float = 0.0):
+        self.now = start
+        self._waiters: list[tuple[float, float, int, asyncio.Future]] = []
+        self._seq = 0
+        self._changed = asyncio.Event()
+
+    def __call__(self) -> float:
+        return self.now
+
+    def _register(self, delay: float) -> asyncio.Future:
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._seq += 1
+        heapq.heappush(self._waiters, (self.now + delay, delay, self._seq, fut))
+        self._changed.set()
+        return fut
+
+    async def wait_until_waiting(
+        self,
+        *,
+        count: int = 1,
+        max_delay: float | None = None,
+        timeout: float = 5.0,
+    ) -> None:
+        """Wait until at least `count` active timers (optionally <= max_delay) exist."""
+
+        def matching() -> int:
+            return sum(
+                1
+                for _wake, delay, _seq, fut in self._waiters
+                if not fut.done() and (max_delay is None or delay <= max_delay)
+            )
+
+        deadline = asyncio.get_running_loop().time() + timeout
+        while matching() < count:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError(
+                    f"Timed out waiting for {count} timer(s) (max_delay={max_delay})"
+                )
+            self._changed.clear()
+            if matching() >= count:
+                break
+            await asyncio.wait_for(self._changed.wait(), remaining)
+
+    async def sleep(self, delay: float) -> None:
+        if delay <= 0:
+            await asyncio.sleep(0)
+            return
+        await self._register(delay)
+
+    async def fast_sleep(self, delay: float) -> None:
+        if delay > 0:
+            self.now += delay
+        await asyncio.sleep(0)
+
+    async def wait_for(self, awaitable, timeout: float | None):
+        if timeout is None:
+            return await awaitable
+        task = asyncio.ensure_future(awaitable)
+        if task.done():
+            return task.result()
+        if timeout <= 0:
+            await asyncio.sleep(0)
+            if task.done():
+                return task.result()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            raise asyncio.TimeoutError()
+        timer = self._register(timeout)
+        try:
+            done, _ = await asyncio.wait(
+                {task, timer}, return_when=asyncio.FIRST_COMPLETED
+            )
+        except asyncio.CancelledError:
+            timer.cancel()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            raise
+        if task in done:
+            timer.cancel()
+            return task.result()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        raise asyncio.TimeoutError()
+
+    async def advance(self, seconds: float) -> None:
+        target = self.now + seconds
+        while True:
+            while self._waiters and self._waiters[0][3].done():
+                heapq.heappop(self._waiters)
+            if not self._waiters or self._waiters[0][0] > target + 1e-12:
+                break
+            wake_time, _delay, _seq, fut = heapq.heappop(self._waiters)
+            self.now = wake_time
+            if not fut.done():
+                fut.set_result(None)
+            for _ in range(3):
+                await asyncio.sleep(0)
+        self.now = max(self.now, target)
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+
+def wait_for_ssdp_datagrams(count: int = 2, timeout: float = 2.0):
+    """Return an ssdp.WAIT_SEARCH hook that finishes once `count` datagrams arrive."""
+
+    async def wait(_timeout: float, protocol) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while protocol.received_count < count:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return
+            protocol.received.clear()
+            if protocol.received_count >= count:
+                return
+            try:
+                await asyncio.wait_for(protocol.received.wait(), remaining)
+            except asyncio.TimeoutError:
+                return
+
+    return wait
 
 
 _MEMORY_EOF = object()
+
+
+class FastThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that skips reverse DNS on bind and wakes immediately on shutdown."""
+
+    daemon_threads = True
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate: bool = True):
+        self._stop_event = threading.Event()
+        self._stopped_event = threading.Event()
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
+        try:
+            super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+        except BaseException:
+            for sock in (self._wake_r, self._wake_w):
+                sock.close()
+            raise
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = port
+
+    def serve_forever(self, poll_interval: float = 0.5):
+        self._stopped_event.clear()
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(self, selectors.EVENT_READ)
+                selector.register(self._wake_r, selectors.EVENT_READ)
+                while not self._stop_event.is_set():
+                    ready = selector.select(poll_interval)
+                    if self._stop_event.is_set():
+                        break
+                    for key, _ in ready:
+                        if key.fileobj is self:
+                            self._handle_request_noblock()
+                    self.service_actions()
+        finally:
+            self._stopped_event.set()
+
+    def shutdown(self):
+        self._stop_event.set()
+        try:
+            self._wake_w.send(b"\x00")
+        except OSError:
+            pass
+        self._stopped_event.wait()
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            for sock in (self._wake_r, self._wake_w):
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
 
 class InMemoryStreamReader:
@@ -100,9 +324,13 @@ class InMemoryDuplex:
     """A duplex-stream adapter with the subset used by asyncio stream drivers."""
 
     def __init__(
-        self, handler: Callable[[InMemoryStreamReader, InMemoryStreamWriter], Awaitable[None]]
+        self,
+        handler: Callable[[InMemoryStreamReader, InMemoryStreamWriter], Awaitable[None]],
+        *,
+        clock: Callable[[], float] | None = None,
     ):
         self.handler = handler
+        self._clock = clock
         self.connections: list[tuple[InMemoryStreamReader, InMemoryStreamWriter]] = []
         self.client_writes: list[tuple[int, float, bytes]] = []
         self._tasks: set[asyncio.Task] = set()
@@ -113,9 +341,12 @@ class InMemoryDuplex:
         connection_index = len(self.connections)
 
         def record(data: bytes) -> None:
-            self.client_writes.append(
-                (connection_index, asyncio.get_running_loop().time(), bytes(data))
+            now = (
+                self._clock()
+                if self._clock is not None
+                else asyncio.get_running_loop().time()
             )
+            self.client_writes.append((connection_index, now, bytes(data)))
 
         client_writer = InMemoryStreamWriter(server_reader, record)
         server_writer = InMemoryStreamWriter(client_reader)
@@ -133,7 +364,7 @@ class InMemoryDuplex:
 
 
 class FakeEiscp:
-    def __init__(self):
+    def __init__(self, *, sleep: Callable[[float], Awaitable[None]] | None = None):
         self.volume = 48
         self.muted = False
         self.power = True
@@ -141,11 +372,25 @@ class FakeEiscp:
         self.standby = False
         self.refused_mode: str | None = None
         self.status_delay = 0.0
+        self.sleep = sleep or asyncio.sleep
         self.report_power = True
         self.stale_volume_before_ack: int | None = None
         self.suppress_volume_ack = False
         self.server = None
         self.connections = 0
+        self.commands: list[str] = []
+        self._command_event = asyncio.Event()
+
+    async def wait_for_command(self, expected: str, timeout: float = 5.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while expected not in self.commands:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError(f"Command {expected!r} not received")
+            self._command_event.clear()
+            if expected in self.commands:
+                return
+            await asyncio.wait_for(self._command_event.wait(), remaining)
 
     async def start(self, host: str = "127.0.0.1", port: int = 0):
         self.server = await asyncio.start_server(self.handle, host, port)
@@ -161,7 +406,7 @@ class FakeEiscp:
         await writer.drain()
 
     async def send_later(self, writer, message: str):
-        await asyncio.sleep(self.status_delay)
+        await self.sleep(self.status_delay)
         try:
             await self.send(writer, message)
         except (ConnectionError, OSError):
@@ -218,6 +463,8 @@ class FakeEiscp:
                     if code != self.refused_mode:
                         self.mode = code
                         await self.send(writer, f"LMD{self.mode}")
+                self.commands.append(command)
+                self._command_event.set()
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:

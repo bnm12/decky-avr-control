@@ -4,11 +4,15 @@ import asyncio
 import json
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
 from tests import PY_MODULES  # noqa: F401
-from tests.fakes import FakeSsdpResponder
+from tests.fakes import (
+    FakeSsdpResponder,
+    FastThreadingHTTPServer,
+    wait_for_ssdp_datagrams,
+)
 from avr_control import ssdp
 from avr_control.drivers.base import (
     DriverError,
@@ -153,7 +157,7 @@ class FakeYamahaYXC:
             def log_message(self, _format, *args):
                 pass
 
-        self.server = ThreadingHTTPServer((host, port), Handler)
+        self.server = FastThreadingHTTPServer((host, port), Handler)
         self.server.daemon_threads = True
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
@@ -357,7 +361,7 @@ class YamahaDriverTests(unittest.IsolatedAsyncioTestCase):
             await self.driver._api("main/not-a-method")
 
     async def test_discovery_uses_ssdp_and_yamaha_yxc_description(self):
-        http_server = ThreadingHTTPServer(
+        http_server = FastThreadingHTTPServer(
             ("127.0.0.1", 0), YamahaDescriptionHandler
         )
         thread = threading.Thread(target=http_server.serve_forever, daemon=True)
@@ -368,8 +372,10 @@ class YamahaDriverTests(unittest.IsolatedAsyncioTestCase):
             lambda: FakeSsdpResponder(location), local_addr=("127.0.0.1", 0)
         )
         old_address = ssdp.SSDP_ADDRESS
+        old_wait = ssdp.WAIT_SEARCH
         try:
             ssdp.SSDP_ADDRESS = transport.get_extra_info("sockname")
+            ssdp.WAIT_SEARCH = wait_for_ssdp_datagrams(2)
             found = await YamahaDriver.discover(0.1)
             self.assertEqual(len(found), 1)
             self.assertEqual(found[0].driver, "yamaha")
@@ -392,13 +398,14 @@ class YamahaDriverTests(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             ssdp.SSDP_ADDRESS = old_address
+            ssdp.WAIT_SEARCH = old_wait
             transport.close()
             http_server.shutdown()
             http_server.server_close()
             thread.join(timeout=2)
 
     async def test_discovery_rejects_non_yamaha_and_legacy_xml_device(self):
-        http_server = ThreadingHTTPServer(
+        http_server = FastThreadingHTTPServer(
             ("127.0.0.1", 0), YamahaDescriptionHandler
         )
         thread = threading.Thread(target=http_server.serve_forever, daemon=True)
@@ -409,10 +416,12 @@ class YamahaDriverTests(unittest.IsolatedAsyncioTestCase):
             lambda: FakeSsdpResponder(location), local_addr=("127.0.0.1", 0)
         )
         old_address = ssdp.SSDP_ADDRESS
+        old_wait = ssdp.WAIT_SEARCH
         old_manufacturer = YamahaDescriptionHandler.manufacturer
         old_include_yxc = YamahaDescriptionHandler.include_yxc
         try:
             ssdp.SSDP_ADDRESS = transport.get_extra_info("sockname")
+            ssdp.WAIT_SEARCH = wait_for_ssdp_datagrams(2)
             YamahaDescriptionHandler.manufacturer = "Example Audio"
             self.assertEqual(await YamahaDriver.discover(0.1), [])
             YamahaDescriptionHandler.manufacturer = "Yamaha Corporation"
@@ -420,6 +429,7 @@ class YamahaDriverTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await YamahaDriver.discover(0.1), [])
         finally:
             ssdp.SSDP_ADDRESS = old_address
+            ssdp.WAIT_SEARCH = old_wait
             YamahaDescriptionHandler.manufacturer = old_manufacturer
             YamahaDescriptionHandler.include_yxc = old_include_yxc
             transport.close()

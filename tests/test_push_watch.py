@@ -101,6 +101,7 @@ class PushWatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_heos_watch_registers_and_filters_player_events(self):
         registration_count = 0
+        re_registered = asyncio.Event()
 
         async def handle(reader, writer):
             nonlocal registration_count
@@ -145,6 +146,8 @@ class PushWatchTests(unittest.IsolatedAsyncioTestCase):
                     "heos://system/register_for_change_events?enable=on"
                 ):
                     registration_count += 1
+                    if registration_count == 2:
+                        re_registered.set()
                     response = {
                         "heos": {
                             "command": "system/register_for_change_events",
@@ -185,10 +188,7 @@ class PushWatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(registration_count, 1)
             await session.close()
             self.assertEqual(await driver.status(), Status(volume=63, muted=False))
-            for _ in range(100):
-                if registration_count == 2:
-                    break
-                await asyncio.sleep(0.01)
+            await asyncio.wait_for(re_registered.wait(), 2.0)
             self.assertEqual(registration_count, 2)
             await unsubscribe()
         self.assertTrue(duplex.connections[0][1].is_closing())

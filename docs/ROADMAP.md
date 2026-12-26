@@ -33,7 +33,6 @@ Current capabilities and next steps. Decisions with lasting rationale belong in 
    - Yamaha YXC UDP event push
 4. **Store submission:** the owner's steps are in `docs/STORE-SUBMISSION.md` (Stable/Beta testing, screenshots, license provenance, database PR).
 5. **More brands** from `docs/research/avr-brand-feasibility.md`, when owners ask and can send a transcript: Anthem, Arcam, BluOS.
-6. **Test-suite speed:** improve backend test turnaround by injecting clocks or shortening timeouts in the fakes.
 
 ## Not planned
 

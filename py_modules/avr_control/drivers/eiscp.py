@@ -30,6 +30,7 @@ EISCP_PORT = 60128
 DISCOVERY_TARGETS: list[tuple[str, int]] | None = None
 DISCOVERY_BIND_PORT = EISCP_PORT
 DISCOVERY_PORT = EISCP_PORT
+DISCOVERY_STOP: Callable[[int], bool] | None = None
 _DISCOVERY_RE = re.compile(r"ECN([^/\x19\r\n]+)/(\d+)/([^/]*)/([0-9A-Fa-f]+)")
 MODE_NAMES = [
     ("FF", "Auto Surround"),
@@ -205,6 +206,7 @@ def _discover_blocking(timeout: float) -> list[Found]:
         sock.settimeout(0.2)
         probes = [packet("!xECNQSTN\r"), packet("!pECNQSTN\r")]
         by_id: dict[str, Found] = {}
+        received = 0
         end = time.monotonic() + timeout
         last_send = 0.0
         while time.monotonic() < end:
@@ -243,6 +245,9 @@ def _discover_blocking(timeout: float) -> list[Found]:
                 host=address[0],
                 config={"host": address[0], "port": int(port), "model": model},
             )
+            received += 1
+            if DISCOVERY_STOP is not None and DISCOVERY_STOP(received):
+                break
         return list(by_id.values())
     finally:
         sock.close()

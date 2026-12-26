@@ -25,6 +25,48 @@ class ReceiverSessionError(DriverError):
         self.kind = kind
 
 
+async def _await_with_timeout(awaitable: Awaitable[Any], timeout: float) -> Any:
+    """Await with a timeout without Python 3.10 wait_for swallowing cancellation."""
+    task = asyncio.ensure_future(awaitable)
+    if task.done():
+        return task.result()
+    loop = asyncio.get_running_loop()
+    waiter = loop.create_future()
+
+    def on_done(_fut: asyncio.Future) -> None:
+        if not waiter.done():
+            waiter.set_result(True)
+
+    def on_timeout() -> None:
+        if not waiter.done():
+            waiter.set_result(False)
+
+    task.add_done_callback(on_done)
+    handle = loop.call_later(timeout, on_timeout)
+    try:
+        completed = await waiter
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        elif not task.cancelled():
+            task.exception()
+        raise
+    finally:
+        handle.cancel()
+        task.remove_done_callback(on_done)
+    if not completed:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        elif not task.cancelled():
+            task.exception()
+        raise asyncio.TimeoutError
+    return task.result()
+
+
 class _Transaction(Generic[Frame]):
     def __init__(
         self,
@@ -54,12 +96,18 @@ class ReceiverSession(Generic[Frame]):
         read_frame: ReadFrame[Frame],
         *,
         idle_close: float = 0.0,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+        wait_for: Callable[[Awaitable[Any], float], Awaitable[Any]] | None = None,
     ):
         if idle_close < 0:
             raise ValueError("idle_close must not be negative")
         self._connect = connect
         self._read_frame = read_frame
         self._idle_close = idle_close
+        self._clock = clock
+        self._sleep = sleep or asyncio.sleep
+        self._wait_for = wait_for or _await_with_timeout
         self._reader: Any | None = None
         self._writer: Any | None = None
         self._reader_task: asyncio.Task | None = None
@@ -106,19 +154,17 @@ class ReceiverSession(Generic[Frame]):
                 if not isinstance(data, bytes):
                     raise TypeError("transaction writes must be bytes")
                 if min_interval and self._last_write is not None:
-                    delay = min_interval - (
-                        asyncio.get_running_loop().time() - self._last_write
-                    )
+                    delay = min_interval - (self._now() - self._last_write)
                     if delay > 0:
-                        await asyncio.sleep(delay)
+                        await self._sleep(delay)
                 await self._write(data)
-                self._last_write = asyncio.get_running_loop().time()
+                self._last_write = self._now()
 
-            deadline = asyncio.get_running_loop().time() + timeout
+            deadline = self._now() + timeout
             while not required.issubset(transaction.frames):
                 if transaction.error is not None:
                     raise transaction.error
-                remaining = deadline - asyncio.get_running_loop().time()
+                remaining = deadline - self._now()
                 if remaining <= 0:
                     raise ReceiverSessionError(
                         "TCP receiver did not confirm the transaction in time",
@@ -127,13 +173,11 @@ class ReceiverSession(Generic[Frame]):
                 await self._wait_for_change(transaction, remaining)
 
             if optional and optional_grace:
-                optional_deadline = (
-                    asyncio.get_running_loop().time() + optional_grace
-                )
+                optional_deadline = self._now() + optional_grace
                 while not optional.issubset(transaction.frames):
                     if transaction.error is not None:
                         break
-                    remaining = optional_deadline - asyncio.get_running_loop().time()
+                    remaining = optional_deadline - self._now()
                     if remaining <= 0:
                         break
                     await self._wait_for_change(transaction, remaining)
@@ -240,7 +284,7 @@ class ReceiverSession(Generic[Frame]):
         if self._reader is not None and self._writer is not None:
             return
         try:
-            reader, writer = await asyncio.wait_for(
+            reader, writer = await _await_with_timeout(
                 self._connect(), self._CONNECT_TIMEOUT
             )
         except asyncio.CancelledError:
@@ -268,7 +312,7 @@ class ReceiverSession(Generic[Frame]):
             raise ReceiverSessionError("TCP receiver stream is closed", kind="eof")
         try:
             writer.write(data)
-            await asyncio.wait_for(writer.drain(), self._CONNECT_TIMEOUT)
+            await _await_with_timeout(writer.drain(), self._CONNECT_TIMEOUT)
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError as exc:
@@ -328,6 +372,11 @@ class ReceiverSession(Generic[Frame]):
                 transaction.changed.set()
             await self._discard_stream()
 
+    def _now(self) -> float:
+        if self._clock is not None:
+            return self._clock()
+        return asyncio.get_running_loop().time()
+
     async def _wait_for_change(
         self, transaction: _Transaction[Frame], timeout: float
     ) -> None:
@@ -335,7 +384,7 @@ class ReceiverSession(Generic[Frame]):
         if transaction.error is not None:
             return
         try:
-            await asyncio.wait_for(transaction.changed.wait(), timeout)
+            await self._wait_for(transaction.changed.wait(), timeout)
         except asyncio.TimeoutError:
             return
 
@@ -380,7 +429,7 @@ class ReceiverSession(Generic[Frame]):
 
         async def expire() -> None:
             try:
-                await asyncio.sleep(self._idle_close)
+                await self._sleep(self._idle_close)
                 async with self._lock:
                     if not self._subscribers and self._group_owner is None:
                         await self._discard_stream()
@@ -416,6 +465,31 @@ class ReceiverSession(Generic[Frame]):
 
 
 _SESSIONS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_TIMING_OVERRIDE: (
+    tuple[
+        Callable[[], float] | None,
+        Callable[[float], Awaitable[None]] | None,
+        Callable[[Awaitable[Any], float], Awaitable[Any]] | None,
+    ]
+    | None
+) = None
+
+
+@contextlib.contextmanager
+def session_timing(
+    *,
+    clock: Callable[[], float] | None = None,
+    sleep: Callable[[float], Awaitable[None]] | None = None,
+    wait_for: Callable[[Awaitable[Any], float], Awaitable[Any]] | None = None,
+):
+    """Inject clock/sleep/wait_for into sessions created within this context."""
+    global _TIMING_OVERRIDE
+    previous = _TIMING_OVERRIDE
+    _TIMING_OVERRIDE = (clock, sleep, wait_for)
+    try:
+        yield
+    finally:
+        _TIMING_OVERRIDE = previous
 
 
 def shared_session(
@@ -427,14 +501,18 @@ def shared_session(
     if sessions is None:
         sessions = weakref.WeakValueDictionary()
         _SESSIONS[loop] = sessions
+    timing = _TIMING_OVERRIDE
     # Framing is part of the key: a custom port may intentionally host a
     # different protocol, and its frames must never be consumed by this adapter.
-    key = (host, int(port), read_frame)
+    key = (host, int(port), read_frame, timing)
     session = sessions.get(key)
     if session is None:
         async def connect():
             return await asyncio.open_connection(host, int(port))
 
-        session = ReceiverSession(connect, read_frame)
+        clock, sleep, wait_for = timing if timing is not None else (None, None, None)
+        session = ReceiverSession(
+            connect, read_frame, clock=clock, sleep=sleep, wait_for=wait_for
+        )
         sessions[key] = session
     return session

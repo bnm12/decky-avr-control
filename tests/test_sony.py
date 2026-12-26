@@ -4,11 +4,15 @@ import asyncio
 import json
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlparse
 
 from tests import PY_MODULES  # noqa: F401
-from tests.fakes import FakeSsdpResponder
+from tests.fakes import (
+    FakeSsdpResponder,
+    FastThreadingHTTPServer,
+    wait_for_ssdp_datagrams,
+)
 from avr_control import ssdp
 from avr_control.drivers.base import (
     MODE,
@@ -136,7 +140,7 @@ class FakeSonyScalarWebAPI:
             def log_message(self, _format, *args):
                 pass
 
-        self.server = ThreadingHTTPServer((host, port), Handler)
+        self.server = FastThreadingHTTPServer((host, port), Handler)
         self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -366,7 +370,7 @@ class SonyDriverTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_discovery_reads_scalar_base_url_and_uses_its_port(self):
-        description = ThreadingHTTPServer(
+        description = FastThreadingHTTPServer(
             ("127.0.0.1", 0), SonyDescriptionHandler
         )
         description_thread = threading.Thread(
@@ -383,8 +387,10 @@ class SonyDriverTests(unittest.IsolatedAsyncioTestCase):
             lambda: FakeSsdpResponder(location), local_addr=("127.0.0.1", 0)
         )
         old_address = ssdp.SSDP_ADDRESS
+        old_wait = ssdp.WAIT_SEARCH
         try:
             ssdp.SSDP_ADDRESS = transport.get_extra_info("sockname")
+            ssdp.WAIT_SEARCH = wait_for_ssdp_datagrams(2)
             found = await SonyDriver.discover(0.1)
             self.assertEqual(len(found), 1)
             self.assertEqual(found[0].driver, "sony")
@@ -401,6 +407,7 @@ class SonyDriverTests(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             ssdp.SSDP_ADDRESS = old_address
+            ssdp.WAIT_SEARCH = old_wait
             transport.close()
             SonyDescriptionHandler.base_url = old_base_url
             SonyDescriptionHandler.include_video = old_video
@@ -409,7 +416,7 @@ class SonyDriverTests(unittest.IsolatedAsyncioTestCase):
             description_thread.join(timeout=2)
 
     async def test_discovery_rejects_video_devices(self):
-        description = ThreadingHTTPServer(
+        description = FastThreadingHTTPServer(
             ("127.0.0.1", 0), SonyDescriptionHandler
         )
         description_thread = threading.Thread(
@@ -426,11 +433,14 @@ class SonyDriverTests(unittest.IsolatedAsyncioTestCase):
             lambda: FakeSsdpResponder(location), local_addr=("127.0.0.1", 0)
         )
         old_address = ssdp.SSDP_ADDRESS
+        old_wait = ssdp.WAIT_SEARCH
         try:
             ssdp.SSDP_ADDRESS = transport.get_extra_info("sockname")
+            ssdp.WAIT_SEARCH = wait_for_ssdp_datagrams(2)
             self.assertEqual(await SonyDriver.discover(0.1), [])
         finally:
             ssdp.SSDP_ADDRESS = old_address
+            ssdp.WAIT_SEARCH = old_wait
             transport.close()
             SonyDescriptionHandler.base_url = old_base_url
             SonyDescriptionHandler.include_video = old_video

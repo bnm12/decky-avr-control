@@ -4,7 +4,12 @@ import asyncio
 import unittest
 
 from tests import PY_MODULES  # noqa: F401
-from tests.fakes import InMemoryDuplex, InMemoryStreamReader
+from tests.fakes import (
+    FastSleepClock,
+    InMemoryDuplex,
+    InMemoryStreamReader,
+    ManualAsyncClock,
+)
 from avr_control.drivers.base import DriverError
 from avr_control.drivers.receiver_session import ReceiverSession
 
@@ -51,7 +56,8 @@ class ReceiverSessionTests(unittest.IsolatedAsyncioTestCase):
         second = asyncio.create_task(
             session.transact([b"B\n"], _reply, frozenset({"reply"}), timeout=1)
         )
-        await asyncio.sleep(0.02)
+        for _ in range(5):
+            await asyncio.sleep(0)
         self.assertEqual(commands, [b"A"])
         release_first.set()
         first_result, second_result = await asyncio.gather(first, second)
@@ -119,29 +125,47 @@ class ReceiverSessionTests(unittest.IsolatedAsyncioTestCase):
         await duplex.close()
 
     async def test_timeout_and_cancellation_discard_streams(self):
+        slow_received = asyncio.Event()
         release_slow = asyncio.Event()
+        timeout_received = asyncio.Event()
 
         async def handle(reader, writer):
             while line := await reader.readline():
                 command = line.strip()
-                if command == b"SLOW":
+                if command == b"TIMEOUT":
+                    timeout_received.set()
+                elif command == b"SLOW":
+                    slow_received.set()
                     await release_slow.wait()
                 elif command == b"OK":
                     writer.write(b"reply:ok\n")
                     await writer.drain()
 
+        clock = ManualAsyncClock()
         duplex = InMemoryDuplex(handle)
-        session = ReceiverSession(duplex.connect, _read_line)
-        with self.assertRaises(DriverError):
-            await session.transact(
+        session = ReceiverSession(
+            duplex.connect,
+            _read_line,
+            clock=clock,
+            sleep=clock.sleep,
+            wait_for=clock.wait_for,
+        )
+        timed_out = asyncio.create_task(
+            session.transact(
                 [b"TIMEOUT\n"], _reply, frozenset({"reply"}), timeout=0.02
             )
+        )
+        await asyncio.wait_for(timeout_received.wait(), 1)
+        await clock.wait_until_waiting()
+        await clock.advance(0.02)
+        with self.assertRaises(DriverError):
+            await timed_out
         self.assertEqual(len(duplex.connections), 1)
 
         cancelled = asyncio.create_task(
             session.transact([b"SLOW\n"], _reply, frozenset({"reply"}), timeout=1)
         )
-        await asyncio.sleep(0.02)
+        await asyncio.wait_for(slow_received.wait(), 1)
         cancelled.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await cancelled
@@ -152,6 +176,30 @@ class ReceiverSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["reply"], b"reply:ok")
         self.assertEqual(len(duplex.connections), 3)
+        await session.close()
+        await duplex.close()
+
+    async def test_cancellation_during_write_drain_propagates_and_discards_stream(self):
+        write_started = asyncio.Event()
+        release_server = asyncio.Event()
+
+        async def handle(reader, _writer):
+            while line := await reader.readline():
+                if line.strip() == b"SLOW":
+                    write_started.set()
+                    await release_server.wait()
+
+        duplex = InMemoryDuplex(handle)
+        session = ReceiverSession(duplex.connect, _read_line)
+        cancelled = asyncio.create_task(
+            session.transact([b"SLOW\n"], _reply, frozenset({"reply"}), timeout=1)
+        )
+        await asyncio.wait_for(write_started.wait(), 1)
+        cancelled.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(cancelled, 1)
+        self.assertTrue(duplex.connections[0][1].is_closing())
+        release_server.set()
         await session.close()
         await duplex.close()
 
@@ -212,8 +260,15 @@ class ReceiverSessionTests(unittest.IsolatedAsyncioTestCase):
             writer.write(b"reply:done\n")
             await writer.drain()
 
-        duplex = InMemoryDuplex(handle)
-        session = ReceiverSession(duplex.connect, _read_line)
+        clock = FastSleepClock()
+        duplex = InMemoryDuplex(handle, clock=clock)
+        session = ReceiverSession(
+            duplex.connect,
+            _read_line,
+            clock=clock,
+            sleep=clock.sleep,
+            wait_for=clock.wait_for,
+        )
         await session.transact(
             [b"ONE\n", b"TWO\n", b"THREE\n"],
             _reply,
@@ -229,31 +284,44 @@ class ReceiverSessionTests(unittest.IsolatedAsyncioTestCase):
         await duplex.close()
 
     async def test_optional_reply_grace_collects_late_frame(self):
+        clock = ManualAsyncClock()
+
         async def handle(reader, writer):
             while line := await reader.readline():
                 if line.strip() == b"QUERY":
                     writer.write(b"reply:required\n")
                     await writer.drain()
-                    await asyncio.sleep(0.02)
+                    await clock.sleep(0.02)
                     writer.write(b"optional:extra\n")
                     await writer.drain()
 
         duplex = InMemoryDuplex(handle)
-        session = ReceiverSession(duplex.connect, _read_line)
-        result = await session.transact(
-            [b"QUERY\n"],
-            lambda frame: (
-                "reply"
-                if frame.startswith(b"reply:")
-                else "optional"
-                if frame.startswith(b"optional:")
-                else None
-            ),
-            frozenset({"reply"}),
-            timeout=1,
-            optional=frozenset({"optional"}),
-            optional_grace=0.1,
+        session = ReceiverSession(
+            duplex.connect,
+            _read_line,
+            clock=clock,
+            sleep=clock.sleep,
+            wait_for=clock.wait_for,
         )
+        task = asyncio.create_task(
+            session.transact(
+                [b"QUERY\n"],
+                lambda frame: (
+                    "reply"
+                    if frame.startswith(b"reply:")
+                    else "optional"
+                    if frame.startswith(b"optional:")
+                    else None
+                ),
+                frozenset({"reply"}),
+                timeout=1,
+                optional=frozenset({"optional"}),
+                optional_grace=0.1,
+            )
+        )
+        await clock.wait_until_waiting(count=2, max_delay=0.1)
+        await clock.advance(0.02)
+        result = await task
         self.assertEqual(result["reply"], b"reply:required")
         self.assertEqual(result["optional"], b"optional:extra")
         await session.close()
@@ -294,17 +362,26 @@ class ReceiverSessionTests(unittest.IsolatedAsyncioTestCase):
                 writer.write(b"reply:pong\n")
                 await writer.drain()
 
+        clock = ManualAsyncClock()
         duplex = InMemoryDuplex(handle)
-        session = ReceiverSession(duplex.connect, _read_line, idle_close=0.08)
+        session = ReceiverSession(
+            duplex.connect,
+            _read_line,
+            idle_close=0.08,
+            clock=clock,
+            sleep=clock.sleep,
+            wait_for=clock.wait_for,
+        )
         for _ in range(2):
             result = await session.transact(
                 [b"PING\n"], _reply, frozenset({"reply"}), timeout=1
             )
             self.assertEqual(result["reply"], b"reply:pong")
-            await asyncio.sleep(0.02)
+            await clock.wait_until_waiting(max_delay=0.08)
+            await clock.advance(0.02)
         self.assertEqual(len(duplex.connections), 1)
 
-        await asyncio.sleep(0.1)
+        await clock.advance(0.08)
         await session.transact(
             [b"PING\n"], _reply, frozenset({"reply"}), timeout=1
         )
