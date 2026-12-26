@@ -362,7 +362,9 @@ class DenonDriverTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.fast_clock = FastSleepClock()
         self._timing_cm = session_timing(
-            clock=self.fast_clock, sleep=self.fast_clock.sleep
+            clock=self.fast_clock,
+            sleep=self.fast_clock.sleep,
+            wait_for=self.fast_clock.wait_for,
         )
         self._timing_cm.__enter__()
         self.fake = FakeDenon()

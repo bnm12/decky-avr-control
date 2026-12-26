@@ -25,6 +25,48 @@ class ReceiverSessionError(DriverError):
         self.kind = kind
 
 
+async def _await_with_timeout(awaitable: Awaitable[Any], timeout: float) -> Any:
+    """Await with a timeout without Python 3.10 wait_for swallowing cancellation."""
+    task = asyncio.ensure_future(awaitable)
+    if task.done():
+        return task.result()
+    loop = asyncio.get_running_loop()
+    waiter = loop.create_future()
+
+    def on_done(_fut: asyncio.Future) -> None:
+        if not waiter.done():
+            waiter.set_result(True)
+
+    def on_timeout() -> None:
+        if not waiter.done():
+            waiter.set_result(False)
+
+    task.add_done_callback(on_done)
+    handle = loop.call_later(timeout, on_timeout)
+    try:
+        completed = await waiter
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        elif not task.cancelled():
+            task.exception()
+        raise
+    finally:
+        handle.cancel()
+        task.remove_done_callback(on_done)
+    if not completed:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        elif not task.cancelled():
+            task.exception()
+        raise asyncio.TimeoutError
+    return task.result()
+
+
 class _Transaction(Generic[Frame]):
     def __init__(
         self,
@@ -65,7 +107,7 @@ class ReceiverSession(Generic[Frame]):
         self._idle_close = idle_close
         self._clock = clock
         self._sleep = sleep or asyncio.sleep
-        self._wait_for = wait_for or asyncio.wait_for
+        self._wait_for = wait_for or _await_with_timeout
         self._reader: Any | None = None
         self._writer: Any | None = None
         self._reader_task: asyncio.Task | None = None
@@ -128,14 +170,7 @@ class ReceiverSession(Generic[Frame]):
                         "TCP receiver did not confirm the transaction in time",
                         kind="confirmation",
                     )
-                if not await self._wait_for_change(transaction, remaining):
-                    if not required.issubset(transaction.frames):
-                        if transaction.error is not None:
-                            raise transaction.error
-                        raise ReceiverSessionError(
-                            "TCP receiver did not confirm the transaction in time",
-                            kind="confirmation",
-                        )
+                await self._wait_for_change(transaction, remaining)
 
             if optional and optional_grace:
                 optional_deadline = self._now() + optional_grace
@@ -145,8 +180,7 @@ class ReceiverSession(Generic[Frame]):
                     remaining = optional_deadline - self._now()
                     if remaining <= 0:
                         break
-                    if not await self._wait_for_change(transaction, remaining):
-                        break
+                    await self._wait_for_change(transaction, remaining)
             return dict(transaction.frames)
         except asyncio.CancelledError:
             await self._discard_stream()
@@ -250,7 +284,7 @@ class ReceiverSession(Generic[Frame]):
         if self._reader is not None and self._writer is not None:
             return
         try:
-            reader, writer = await asyncio.wait_for(
+            reader, writer = await _await_with_timeout(
                 self._connect(), self._CONNECT_TIMEOUT
             )
         except asyncio.CancelledError:
@@ -278,7 +312,7 @@ class ReceiverSession(Generic[Frame]):
             raise ReceiverSessionError("TCP receiver stream is closed", kind="eof")
         try:
             writer.write(data)
-            await asyncio.wait_for(writer.drain(), self._CONNECT_TIMEOUT)
+            await _await_with_timeout(writer.drain(), self._CONNECT_TIMEOUT)
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError as exc:
@@ -345,15 +379,14 @@ class ReceiverSession(Generic[Frame]):
 
     async def _wait_for_change(
         self, transaction: _Transaction[Frame], timeout: float
-    ) -> bool:
+    ) -> None:
         transaction.changed.clear()
         if transaction.error is not None:
-            return True
+            return
         try:
             await self._wait_for(transaction.changed.wait(), timeout)
-            return True
         except asyncio.TimeoutError:
-            return False
+            return
 
     def _notify(self, frame: Frame) -> None:
         for handler in tuple(self._subscribers):

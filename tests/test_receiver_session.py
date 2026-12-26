@@ -179,6 +179,30 @@ class ReceiverSessionTests(unittest.IsolatedAsyncioTestCase):
         await session.close()
         await duplex.close()
 
+    async def test_cancellation_during_write_drain_propagates_and_discards_stream(self):
+        write_started = asyncio.Event()
+        release_server = asyncio.Event()
+
+        async def handle(reader, _writer):
+            while line := await reader.readline():
+                if line.strip() == b"SLOW":
+                    write_started.set()
+                    await release_server.wait()
+
+        duplex = InMemoryDuplex(handle)
+        session = ReceiverSession(duplex.connect, _read_line)
+        cancelled = asyncio.create_task(
+            session.transact([b"SLOW\n"], _reply, frozenset({"reply"}), timeout=1)
+        )
+        await asyncio.wait_for(write_started.wait(), 1)
+        cancelled.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(cancelled, 1)
+        self.assertTrue(duplex.connections[0][1].is_closing())
+        release_server.set()
+        await session.close()
+        await duplex.close()
+
     async def test_eof_and_failed_reconnect_raise_driver_error(self):
         accepted = 0
 
@@ -239,7 +263,11 @@ class ReceiverSessionTests(unittest.IsolatedAsyncioTestCase):
         clock = FastSleepClock()
         duplex = InMemoryDuplex(handle, clock=clock)
         session = ReceiverSession(
-            duplex.connect, _read_line, clock=clock, sleep=clock.sleep
+            duplex.connect,
+            _read_line,
+            clock=clock,
+            sleep=clock.sleep,
+            wait_for=clock.wait_for,
         )
         await session.transact(
             [b"ONE\n", b"TWO\n", b"THREE\n"],

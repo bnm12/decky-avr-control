@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable
 from http.server import ThreadingHTTPServer
 
 from avr_control.drivers.eiscp import packet
+from avr_control.drivers.receiver_session import _await_with_timeout
 
 
 class FastSleepClock:
@@ -31,6 +32,15 @@ class FastSleepClock:
             self.sleeps.append(delay)
             self.now += delay
         await asyncio.sleep(0)
+
+    async def wait_for(self, awaitable, timeout: float | None):
+        if timeout is None:
+            return await awaitable
+        try:
+            return await _await_with_timeout(awaitable, timeout)
+        except asyncio.TimeoutError:
+            self.now += max(0.0, timeout)
+            raise
 
 
 class ManualAsyncClock:

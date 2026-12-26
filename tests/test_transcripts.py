@@ -194,7 +194,11 @@ class TranscriptReplayTests(unittest.IsolatedAsyncioTestCase):
         driver_error = None
         fast_clock = FastSleepClock()
         try:
-            with session_timing(clock=fast_clock, sleep=fast_clock.sleep):
+            with session_timing(
+                clock=fast_clock,
+                sleep=fast_clock.sleep,
+                wait_for=fast_clock.wait_for,
+            ):
                 actual = await asyncio.wait_for(read_snapshot(driver), timeout=15)
         except Exception as exc:
             driver_error = exc
@@ -295,7 +299,11 @@ class TranscriptReplayTests(unittest.IsolatedAsyncioTestCase):
         )
         fast_clock = FastSleepClock()
         try:
-            with session_timing(clock=fast_clock, sleep=fast_clock.sleep):
+            with session_timing(
+                clock=fast_clock,
+                sleep=fast_clock.sleep,
+                wait_for=fast_clock.wait_for,
+            ):
                 transcript = await capture_found(found)
         finally:
             await receiver.close()
