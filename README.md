@@ -1,5 +1,7 @@
 # AVR Control
 
+![A Steam Deck controls a home cinema receiver over Wi-Fi.](docs/avr-control.svg)
+
 Control your home cinema receiver from the Steam Quick Access menu without another remote. Adjust volume, mute, power, and listening modes over your local network, or let the plugin remember settings per game and lower the volume at night.
 
 ## Supported receivers
