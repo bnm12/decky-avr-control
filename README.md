@@ -1,10 +1,10 @@
 # AVR Control
 
-Control your home cinema receiver from the Steam Quick Access menu instead of reaching for another remote. Adjust volume, mute, power, and listening modes over your local network, or let the plugin remember settings per game and lower the volume at night.
+Control your home cinema receiver from the Steam Quick Access menu without another remote. Adjust volume, mute, power, and listening modes over your local network, or let the plugin remember settings per game and lower the volume at night.
 
 ## Supported receivers
 
-Only the eISCP driver for Onkyo, Integra, and 2016 or newer Pioneer receivers has been tried on real hardware. We tested volume, discovery, and listening modes on a Pioneer VSX-935, while power, push updates, schedules, and sleep automation are still unverified on hardware.
+Only the eISCP driver for Onkyo, Integra, and 2016 or newer Pioneer receivers has been tried on real hardware. We tested volume, discovery, and listening modes on a Pioneer VSX-935, while power, push updates, schedules, and sleep automation remain unverified.
 
 Drivers for Yamaha, Denon, Marantz, HEOS, Sony, pre-2016 Pioneer, Sonos or UPnP, and Home Assistant are tested only against simulators and are experimental. See [docs/GUIDE.md](docs/GUIDE.md#supported-receivers) for capabilities, protocol specs, and Home Assistant setup.
 
@@ -12,16 +12,23 @@ If you own an experimental receiver, a two-minute read-only capture helps us con
 
 ## Install
 
-AVR Control is not in the Decky store yet, so install it from GitHub.
+AVR Control is not in the Decky store yet, so install it in Desktop Mode. Run `passwd` first if you have no `sudo` password.
 
-1. Download [avr-control.zip](https://github.com/bnm12/decky-avr-control/releases/latest/download/avr-control.zip) from the latest release.
-2. Unzip it into `~/homebrew/plugins/` with `sudo` so it extracts to `~/homebrew/plugins/avr-control/`.
-3. Run `sudo systemctl restart plugin_loader`.
-4. Open AVR Control in the Quick Access menu. It searches your network automatically on first run. If your receiver does not appear, tap Search network, enter its IP address, or follow [the Home Assistant steps](docs/GUIDE.md#using-home-assistant).
+1. Download [avr-control.zip](https://github.com/bnm12/decky-avr-control/releases/latest/download/avr-control.zip) to your Downloads folder.
+2. Open Konsole and run this to install or update without deleting your settings:
+
+   ```sh
+   unzip -tq ~/Downloads/avr-control.zip &&
+     sudo rm -rf ~/homebrew/plugins/avr-control &&
+     sudo unzip -q ~/Downloads/avr-control.zip -d ~/homebrew/plugins/ &&
+     sudo systemctl restart plugin_loader
+   ```
+
+3. Open AVR Control in the Quick Access menu. It searches your network automatically on first run. If your receiver does not appear, tap Search network, enter its IP address, or follow [the Home Assistant steps](docs/GUIDE.md#using-home-assistant).
 
 ## Everyday use
 
-Unsupported controls stay hidden. You can set a volume cap so the slider never gets too loud, toggle late night mode for a quieter cap, or schedule quiet hours in local time. While a game runs, opt it in to remember its volume, listening mode, or both. Optional sleep and wake toggles turn supported receivers on when Steam wakes and off when Steam sleeps. See [docs/GUIDE.md](docs/GUIDE.md#controls-and-automation) for details.
+Unsupported controls stay hidden. You can set a volume cap so the slider never gets too loud, toggle late night mode for a quieter cap, or schedule quiet hours in local time. While a game runs, opt it in to remember its volume, listening mode, or both. Optional toggles power supported receivers on when Steam wakes and off when it sleeps. See [docs/GUIDE.md](docs/GUIDE.md#controls-and-automation) for details.
 
 ## Troubleshooting
 
