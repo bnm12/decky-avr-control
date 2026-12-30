@@ -30,7 +30,11 @@ AVR Control is not in the Decky store yet, so install it in Desktop Mode. Run `p
 
 ## Everyday use
 
-Unsupported controls stay hidden. You can set a volume cap so the slider never gets too loud, toggle late night mode for a quieter cap, or schedule quiet hours in local time. While a game runs, opt it in to remember its volume, listening mode, or both. Optional toggles power supported receivers on when Steam wakes and off when it sleeps. See [docs/GUIDE.md](docs/GUIDE.md#controls-and-automation) for details.
+Controls vary by receiver. Set a volume cap in **Setup**. In **Now**, turn on late night mode for a lower cap. In **Game**, remember volume and listening mode per game. In **Auto**, [schedule quiet hours or link receiver power to Steam sleep and wake](docs/GUIDE.md#controls-and-automation).
+
+<img src="docs/now-preview.png" width="46%" align="top" alt="Now showing saved volume"> <img src="docs/auto-preview.png" width="46%" align="top" alt="Auto showing quiet hours">
+
+*Local previews use mock data and approximate Steam controls.*
 
 ## Troubleshooting
 
@@ -45,6 +49,6 @@ AVR Control contacts only your receiver on the local network and any Home Assist
 
 ## Development and license
 
-To build locally, run tests, collect eISCP listening-mode codes, or publish a release, see [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for builds, tests, listening-mode codes and releases.
 
 AVR Control is released under the MIT License. See [LICENSE](LICENSE).
