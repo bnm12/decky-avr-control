@@ -165,7 +165,8 @@ def main():
     print(f"\nRecorded {len(modes)} listening mode(s), saved to {args.output}:\n")
     for code, name in sorted(modes.items()):
         print(f"  {code}  {name or '(unnamed)'}")
-    print("\nPaste this list into the chat and the plugin can offer a mode picker.")
+    print("\nTo add these names to the plugin's mode picker, paste this list into an issue:")
+    print("https://github.com/bnm12/decky-avr-control/issues/new/choose")
 
 
 if __name__ == "__main__":

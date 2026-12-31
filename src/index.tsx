@@ -240,10 +240,11 @@ function AboutSection() {
     <PanelSection title="About AVR Control">
       <PanelSectionRow>
         <div>
-          eISCP is hardware-verified on the Pioneer VSX-935. Experimental
-          drivers: Yamaha YXC and YNC, Sony ScalarWebAPI, Denon/Marantz, HEOS,
-          legacy Pioneer telnet, UPnP/Sonos, and Home Assistant. These are
-          simulator-tested only.
+          The eISCP driver is tested on a Pioneer VSX-935 for volume, discovery,
+          and listening modes. Power, push updates, schedules, and sleep
+          automation are not verified there yet. Experimental drivers: Yamaha YXC
+          and YNC, Sony ScalarWebAPI, Denon/Marantz, HEOS, legacy Pioneer telnet,
+          UPnP/Sonos, and Home Assistant. These are simulator-tested only.
         </div>
       </PanelSectionRow>
       <PanelSectionRow>

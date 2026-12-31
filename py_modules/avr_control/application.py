@@ -2016,7 +2016,7 @@ class ControlApplication:
                 raise self._stale_receiver_error()
             driver = await self._ensure_initialized(driver, generation)
             if MODE not in driver.capabilities:
-                return {"ok": False, "error": "Listening modes need the eISCP protocol"}
+                return {"ok": False, "error": "This receiver doesn't support changing the listening mode"}
             profile_generation = self._profile_transition_generation
             confirmed = await self._run(
                 "set_mode", code, generation=generation, driver=driver
