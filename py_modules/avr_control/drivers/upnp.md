@@ -59,7 +59,7 @@ Content-Type: text/xml; charset="utf-8"
 
 [spec][1] The SCPD `Volume` state variable may provide `minimum`, `maximum`, and `step`; the driver reads those values when available. [assumed] Without a usable range, the driver uses 0–100, step 1. The default cap is raw value 40, clamped to the reported range. Requested volumes are floored to the nearest legal step at or below the request, never below the reported minimum.
 
-[community][3][4] Sonos commonly uses the 0–100 volume range, represented as `%`. [assumed] For a non-0–100 range, the driver preserves the renderer's raw minimum, maximum, and step and still labels the scale `%` because `VolumeScale` only supports `dB` or `%`; this is not normalized to 0–100 and is not a dB conversion.
+[community][3][4] Sonos commonly uses the 0–100 volume range, represented as `%`. [assumed] For a non-0–100 range, the driver preserves the renderer's raw minimum, maximum, and step and labels the scale `%`. The values are not normalized to 0–100 or converted to dB.
 
 ## Listening modes
 

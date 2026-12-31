@@ -14,7 +14,7 @@ export function VolumeLimitsSection({ avr }: Props) {
   if (!snapshot?.scale || !snapshot.capabilities.includes("volume")) return null;
 
   return (
-    <PanelSection title="Volume limits">
+    <PanelSection title="Volume caps">
       <PanelSectionRow>
         <TextField
           label={formatVolume(null, snapshot.scale.unit, "Volume cap")}
